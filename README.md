@@ -15,7 +15,7 @@ This project provides a universal inference runtime for [YOLO-Master](https://gi
 
 ## 📲 Distribution Update (2-12-2026): YOLO-Master Edge iOS v1.2.1 is officially live on the App Store in all countries and regions!
 
-<img height="512" alt="en-1" src="https://github.com/user-attachments/assets/34d42480-a6a7-446c-b403-f6f15cb26ef7" /> <img height="512" alt="en-2" src="https://github.com/user-attachments/assets/628d6f73-960b-439b-9c8f-b7fc775544ae" /> <img height="512" alt="en-4" src="https://github.com/user-attachments/assets/9fc7d296-8cc1-416f-b824-45c847c624af" /> <img height="512" alt="en-8" src="https://github.com/user-attachments/assets/c7aed24b-8480-4d86-acbf-0d7dc92c6b90" />
+<img height="400" alt="en-1" src="https://github.com/user-attachments/assets/34d42480-a6a7-446c-b403-f6f15cb26ef7" /> <img height="400" alt="en-2" src="https://github.com/user-attachments/assets/628d6f73-960b-439b-9c8f-b7fc775544ae" /> <img height="400" alt="en-4" src="https://github.com/user-attachments/assets/9fc7d296-8cc1-416f-b824-45c847c624af" /> <img height="400" alt="en-8" src="https://github.com/user-attachments/assets/c7aed24b-8480-4d86-acbf-0d7dc92c6b90" />
 
 <a href="https://apps.apple.com/app/yolo-master-edge/id6805494583">
   <img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="88" alt="Download on the App Store">
