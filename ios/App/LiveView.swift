@@ -47,6 +47,7 @@ struct CameraPreview: UIViewRepresentable {
 
 struct LiveView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var localizer = Localizer.shared   // the text follows the language
     @StateObject private var camera = CameraController()
     @State private var models: [BundledModel] = []
     @State private var initializing = true    // first-launch discovery/compile in flight
@@ -58,6 +59,7 @@ struct LiveView: View {
     @State private var statPre: Double = 0
     @State private var statInf: Double = 0
     @State private var statDec: Double = 0
+    @State private var statModels: (first: Double, second: Double)? = nil   // a two-stage model: each model's time
     @State private var statMask: Double = 0
     @State private var statHz: Double = 0
     @State private var statDets = 0
@@ -79,6 +81,7 @@ struct LiveView: View {
     @State private var focusVisible = false
     @State private var shutterFlash = false   // brief black blink on capture
     @State private var capturing = false      // capture->compose->save in flight
+    @State private var saveProblem: SaveFailure?   // the shutter's picture was not saved -> alert with the reason
     @State private var lensExpanded = false   // zoom chip expanded to lens buttons
     @State private var lensCollapse: Task<Void, Never>?
     @State private var lensRect: CGRect = .zero   // global frame of the lens picker
@@ -112,15 +115,15 @@ struct LiveView: View {
                     // first run after install: .mlpackage -> .mlmodelc compile
                     HStack(spacing: 10) {
                         ProgressView()
-                        Text("Initializing...")
+                        Text(tr("Initializing..."))
                     }
                     .font(.caption)
                     .padding(14)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 } else {
-                    ContentUnavailableView("No models bundled",
+                    ContentUnavailableView(tr("No models bundled"),
                                            systemImage: "shippingbox",
-                                           description: Text("Copy .mlpackage files into ios/Models/, re-run xcodegen, rebuild."))
+                                           description: Text(tr("Copy .mlpackage files into ios/Models/, re-run xcodegen, rebuild.")))
                 }
             } else if camera.authorized {
                 // preview and overlay MUST share one coordinate space: both
@@ -173,15 +176,7 @@ struct LiveView: View {
                 .opacity(flipCover)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
-            if loadingModel {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text("Loading the model (\(compute.rawValue))")
-                }
-                .font(.caption)
-                .padding(14)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-            }
+            // (the notice of a model being loaded is an overlay of the whole tab, further down)
             VStack {
                 Spacer()
                 if camera.authorized, !models.isEmpty {
@@ -225,12 +220,13 @@ struct LiveView: View {
                              dec: statDec, dets: statDets,
                              active: running && !loadingModel,
                              extras: running && !loadingModel
-                                 ? [("camera", String(format: "%.1f fps", statCamHz)),
-                                    ("loop", String(format: "%.1f fps", statLoopHz)),
-                                    ("frame age", String(format: "%.0f ms", statAgeMs))]
+                                 ? [(tr("camera"), String(format: "%.1f fps", statCamHz)),
+                                    (tr("loop"), String(format: "%.1f fps", statLoopHz)),
+                                    (tr("frame age"), String(format: "%.0f ms", statAgeMs))]
                                  : [],
                              fullWidth: true,
-                             mask: isSegModel ? statMask : nil)
+                             mask: isSegModel ? statMask : nil,
+                             models: statModels)
                         .barColumn()   // as wide as the tab bar; a phone's width on a wide screen
                         // 20 pt above the tab bar. Where the tabs are in the strip at the
                         // side (iPhone Duo) there is none: the HUD goes down to where the
@@ -270,6 +266,51 @@ struct LiveView: View {
                 }
             }
             .padding(.top, topGap)      // 0 except on an iPhone Duo (`screenEdgeAware`)
+        }
+        // While a model loads, everything is dimmed and the notice lies over all of it, in
+        // the middle of the screen. The notice used to be one layer of the stack above:
+        // under the shutter row and the stats HUD, and centred in what the top bar and an
+        // open tuning panel left free. With the panel open and the HUD expanded it was
+        // squeezed between the two and covered. The dimming is only seen - nothing is
+        // switched off by it, so a load can still be paused and the tab left.
+        .overlay {
+            ZStack {
+                if loadingModel {
+                    Color.black.opacity(0.45)
+                        .ignoresSafeArea()
+                        .transition(.opacity)
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(tr("Loading the model ({0})", compute.label))
+                    }
+                    .font(.caption)
+                    .padding(14)
+                    // a denser material than the bars': it is read against the dimmed screen
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: loadingModel)
+            .allowsHitTesting(false)
+        }
+        // The shutter's picture did not reach the photo library. The shutter has already
+        // clicked and blinked as if it had, so this says that nothing was saved, and why;
+        // when the reason is the app's Photos permission it leads to the switch, as the
+        // alert of the Photo tab does. It used to fail without a word.
+        .alert(tr("Failed to save the captured image to library"),
+               isPresented: Binding(get: { saveProblem != nil },
+                                    set: { if !$0 { saveProblem = nil } }),
+               presenting: saveProblem) { problem in
+            if problem.offerSettings {
+                Button(tr("Open Settings")) {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+            }
+            Button(tr("OK"), role: .cancel) { }
+        } message: { problem in
+            Text(problem.message)
         }
         .onChange(of: allowCPU) { _, on in if !on && compute == .cpu { compute = ComputeChoice.deviceDefault } }
         .onChange(of: selectedModel) { _, picked in
@@ -425,8 +466,8 @@ struct LiveView: View {
         }
         .buttonStyle(ShutterStyle())
         .disabled(switchingCamera || capturing)
-        .accessibilityLabel(camera.isFront ? "Switch to the back camera"
-                                           : "Switch to the front camera")
+        .accessibilityLabel(camera.isFront ? tr("Switch to the back camera")
+                                           : tr("Switch to the front camera"))
     }
 
     /// Flip between the back and the front camera.
@@ -485,11 +526,11 @@ struct LiveView: View {
     /// alignment moved) instead of being part of it: as part of it, it would make the block
     /// taller and push the text up.
     private var cameraAccessNeeded: some View {
-        ContentUnavailableView("Camera access required", systemImage: "camera.fill",
-                               description: Text("Allow camera access to run live detection"))
+        ContentUnavailableView(tr("Camera access required"), systemImage: "camera.fill",
+                               description: Text(tr("Allow camera access to run live detection")))
             .fixedSize(horizontal: false, vertical: true)
             .overlay(alignment: .bottom) {
-                Button("Open Settings") {
+                Button(tr("Open Settings")) {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
@@ -511,7 +552,7 @@ struct LiveView: View {
     private var controls: some View {
         HStack(spacing: narrow ? 6 : nil) {
             Menu {
-                Picker("Model", selection: $selectedModel) {
+                Picker(tr("Model"), selection: $selectedModel) {
                     ForEach(models) { m in
                         // the model's type as an icon beside its name
                         Label { Text(m.fullName) } icon: { ModelIcon.image(m.kind) }
@@ -525,11 +566,12 @@ struct LiveView: View {
             // pause inference before switching (mac GUI rule). Without camera access nothing
             // runs and the play button is off, so the pickers must not stay locked.
             .disabled(wantRun && camera.authorized)
-            Picker("Compute", selection: $compute) {
+            Picker(tr("Compute"), selection: $compute) {
                 ForEach(ComputeChoice.available(allowCPU: allowCPU)) { c in
-                    Text(c.rawValue).lineLimit(1).fixedSize().tag(c)
+                    Text(c.label).lineLimit(1).fixedSize().tag(c)
                 }
             }
+            .id(localizer.language)   // a picker keeps its options' names: a new one per language (Localization.swift)
             .fixedSize()
             .disabled(wantRun && camera.authorized)
             Spacer(minLength: 0)        // pickers left, buttons right: the bar spans the full width
@@ -655,13 +697,13 @@ struct LiveView: View {
                 // detector the Kit can decode): say why and go back to the paused state.
                 // It used to look like a hung run - pause glyph, pickers greyed out,
                 // nothing drawn, no message.
-                let why = error.localizedDescription
+                let why = localizedReason(error)
                 await MainActor.run {
                     running = false
                     keepAwake(false)
                     loadingModel = false
                     wantRun = false
-                    loadError = "\(model.fullName) could not be loaded. \(why)"
+                    loadError = tr("{0} could not be loaded. {1}", model.fullName, why)
                 }
                 return
             }
@@ -705,7 +747,8 @@ struct LiveView: View {
                 // iPhone 0 for an upright buffer and a quarter-turn for a sideways one,
                 // as before; on an iPad whatever the interface's direction asks for.
                 let sideways = turn == 90 || turn == 270    // width and height swap
-                let frame: ([Detection], CGImage?, Double, Double, Double, Double)? = autoreleasepool {
+                let frame: ([Detection], CGImage?, Double, Double, Double, Double,
+                            (first: Double, second: Double)?)? = autoreleasepool {
                     let forwarded: Detector.RawOutput?
                     if turn != 0 {
                         forwarded = uprightFrame(pb, turn: turn).flatMap { try? det.forward($0) }
@@ -722,10 +765,17 @@ struct LiveView: View {
                         ? det.maskOverlay(Array(d.prefix(100)), raw, maxSide: 640) : nil
                     let t3 = CFAbsoluteTimeGetCurrent()
                     let fwd = (t1 - t0) * 1000
-                    return (d, mask, fwd - raw.inferMs, raw.inferMs,
-                            (t2 - t1) * 1000, (t3 - t2) * 1000)
+                    // A two-stage model decodes the detector's boxes inside its pass, between
+                    // the two models: that time belongs to the decode bar, not to preprocess,
+                    // and each model gets a bar of its own. (`decode` above only hands the
+                    // finished people over then, and the bar read 0.0.)
+                    let stages = raw.twoStage
+                    let decodedInPass = stages?.decodeMs ?? 0
+                    return (d, mask, fwd - raw.inferMs - decodedInPass, raw.inferMs,
+                            (t2 - t1) * 1000 + decodedInPass, (t3 - t2) * 1000,
+                            stages.map { (first: $0.firstMs, second: $0.secondMs) })
                 }
-                guard let (dets, mask, preMS, infMS, decMS, maskMS) = frame else { continue }
+                guard let (dets, mask, preMS, infMS, decMS, maskMS, modelsMS) = frame else { continue }
                 uiTicks += 1
                 let nowT = CFAbsoluteTimeGetCurrent()
                 if nowT - uiWindowStart >= 1.0 {
@@ -759,6 +809,7 @@ struct LiveView: View {
                     statPre = preMS
                     statInf = infMS
                     statDec = decMS
+                    statModels = modelsMS
                     statMask = maskMS
                     statHz = e2eFPS
                     statLoopHz = uiHz
@@ -860,11 +911,30 @@ struct LiveView: View {
                                    label: labelMode, drawBoxes: drawBoxes, pose: poseNow) ?? img
                 }
                 let ui = UIImage(cgImage: img)
-                if PHPhotoLibrary.authorizationStatus(for: .addOnly) == .notDetermined {
-                    _ = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+                // Add-only access, asked for at the first picture. A refusal (just now, in
+                // the prompt, or earlier), a restriction and an error of the save itself
+                // are all reported: the picture is not in the library.
+                var status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+                if status == .notDetermined {
+                    status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
                 }
-                try? await PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.creationRequestForAsset(from: ui)
+                var failure: SaveFailure? = nil
+                if status == .denied {
+                    failure = SaveFailure.denied
+                } else if status == .restricted {
+                    failure = SaveFailure.restricted
+                } else {
+                    do {
+                        try await PHPhotoLibrary.shared().performChanges {
+                            PHAssetChangeRequest.creationRequestForAsset(from: ui)
+                        }
+                    } catch {
+                        failure = SaveFailure.describing(error)
+                    }
+                }
+                let problem = failure
+                if let problem {
+                    await MainActor.run { saveProblem = problem }
                 }
                 await rearmShutter(t0)
             }
@@ -897,6 +967,7 @@ struct LiveView: View {
         statPre = 0
         statInf = 0
         statDec = 0
+        statModels = nil
         statMask = 0
         statHz = 0
         statLoopHz = 0

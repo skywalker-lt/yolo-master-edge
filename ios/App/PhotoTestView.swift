@@ -107,17 +107,17 @@ private func importMessage(tooBig: [String], unreadable: Int) -> String {
     if !tooBig.isEmpty {
         let limit = "\(photoByteLimit / 1_000_000) MB"
         lines.append(tooBig.count == 1
-            ? "The following image failed to import because it is over \(limit):"
-            : "The following images failed to import because they are over \(limit):")
+            ? tr("The following image failed to import because it is over {0}:", limit)
+            : tr("The following images failed to import because they are over {0}:", limit))
         lines += tooBig.prefix(oversizeListed)
         if tooBig.count > oversizeListed {
-            lines.append("and \(tooBig.count - oversizeListed) more")
+            lines.append(tr("and {0} more", tooBig.count - oversizeListed))
         }
     }
     if unreadable == 1 {
-        lines.append("1 image could not be read.")
+        lines.append(tr("1 image could not be read."))
     } else if unreadable > 1 {
-        lines.append("\(unreadable) images could not be read.")
+        lines.append(tr("{0} images could not be read.", unreadable))
     }
     return lines.joined(separator: "\n")
 }
@@ -165,6 +165,7 @@ private struct Shot: Identifiable {
     var pre = 0.0                           // stage times of its pass, ms
     var inf = 0.0
     var dec = 0.0
+    var models: (first: Double, second: Double)? = nil   // a two-stage model: each model's time (their sum is `inf`)
     var maskMs = 0.0
     var wall = 0.0                          // seconds its pass took in the run loop
     var done = false                        // has a result from the model that is loaded now
@@ -188,6 +189,7 @@ private struct Pass: @unchecked Sendable {
     let inf: Double
     let dec: Double
     let maskMs: Double
+    let models: (first: Double, second: Double)?    // a two-stage model: each model's time
 }
 
 /// One mask for the levers' worker to draw again (`remask`): a photo's prototypes, its
@@ -215,31 +217,35 @@ private enum SelectionPrompt {
 
     var title: String {
         switch self {
-        case .save(let n): return n == 1 ? "Save 1 image to Photos?" : "Save \(n) images to Photos?"
-        case .remove(let n): return n == 1 ? "Remove 1 photo from this run?" : "Remove \(n) photos from this run?"
+        case .save(let n): return n == 1 ? tr("Save 1 image to Photos?") : tr("Save {0} images to Photos?", n)
+        case .remove(let n): return n == 1 ? tr("Remove 1 photo from this run?") : tr("Remove {0} photos from this run?", n)
         }
     }
     var message: String {
         switch self {
-        case .save: return "The annotated images are added to your photo library."
-        case .remove: return "The photos stay in your photo library. To have one back in the run, add it again."
+        case .save: return tr("The annotated images are added to your photo library.")
+        case .remove: return tr("The photos stay in your photo library. To have one back in the run, add it again.")
         }
     }
 }
 
-/// Why a save to the photo library did not happen, in words for the user.
-private struct SaveFailure {
+/// Why a save to the photo library did not happen, in words for the user. Photo's export
+/// and Live's shutter both report with it.
+struct SaveFailure {
     let message: String
     let offerSettings: Bool     // the fix is a switch in the app's page of the Settings app
 
-    static let denied = SaveFailure(
-        message: "This app is not allowed to add to your photo library, so nothing was saved. "
-            + "Turn on Photos access for it in Settings, then save again.",
-        offerSettings: true)
-    static let restricted = SaveFailure(
-        message: "Adding to the photo library is restricted on this \(deviceName), for example by "
-            + "Screen Time or a device management profile. Nothing was saved.",
-        offerSettings: false)
+    // computed, not constants: the words are those of the language in use when it happens
+    static var denied: SaveFailure {
+        SaveFailure(
+            message: tr("This app is not allowed to add to your photo library, so nothing was saved. Turn on Photos access for it in Settings, then save again."),
+            offerSettings: true)
+    }
+    static var restricted: SaveFailure {
+        SaveFailure(
+            message: tr("Adding to the photo library is restricted on this {0}, for example by Screen Time or a device management profile. Nothing was saved.", deviceName),
+            offerSettings: false)
+    }
 
     /// The reason behind an error of the save itself. The photo library's own codes for a
     /// refused or restricted access and for a full disk are spelled out; anything else is
@@ -252,13 +258,13 @@ private struct SaveFailure {
             case 3310: return restricted
             case 3305:
                 return SaveFailure(
-                    message: "There is not enough free storage on this \(deviceName) to save the images.",
+                    message: tr("There is not enough free storage on this {0} to save the images.", deviceName),
                     offerSettings: false)
             default: break
             }
         }
         return SaveFailure(
-            message: "The photo library reported: \(ns.localizedDescription) (\(ns.domain) \(ns.code))",
+            message: tr("The photo library reported: {0} ({1} {2})", ns.localizedDescription, ns.domain, ns.code),
             offerSettings: false)
     }
 }
@@ -271,6 +277,7 @@ struct PhotoTestView: View {
     @State private var selectedModel: BundledModel?
     @State private var compute: ComputeChoice = ComputeChoice.deviceDefault
     @AppStorage("allowCPU") private var allowCPU = false
+    @ObservedObject private var localizer = Localizer.shared   // the text follows the language
     @State private var style: BoxStyle = .chip
     @State private var picks: [PhotosPickerItem] = []
     @State private var loadingPicks: Set<String> = []    // identifiers of the photos being loaded
@@ -278,6 +285,8 @@ struct PhotoTestView: View {
     @State private var nextShotID = 0
     @State private var page = 0
     @State private var viewMode: ViewMode = .gallery
+    @State private var leaving = false               // a photo is being left: the pager fades, then goes (`closePager`)
+    @State private var leaveGen = 0                  // which leaving a wait belongs to
     @State private var selecting = false             // gallery: taps choose photos
     @State private var selected: Set<Int> = []       // ids of the chosen photos
     @State private var conf = 0.25
@@ -330,15 +339,20 @@ struct PhotoTestView: View {
     var body: some View {
         NavigationStack {
             // Like Live: the photos fill the screen and the bars float over them on a
-            // translucent material. The top controls and the bottom group (messages, progress,
-            // tuning panel, stats HUD) are safe-area insets, so the gallery scrolls under them
-            // and comes to rest clear of them, and the pager's photo lies under them the way
-            // the camera preview does.
+            // translucent material. The top controls and the stats HUD are safe-area insets,
+            // so the gallery scrolls under them and comes to rest clear of them, and the
+            // pager's photo lies under them the way the camera preview does. The messages,
+            // the progress bar and the tuning panel are an overlay of this stack, at the lower
+            // edge of what the two insets leave free - that is just above the HUD - and take
+            // no room from an open photo (`floatingBars`); the gallery keeps clear of them.
             // The bars are exactly as wide as the tab bar and as the same bars in Live
             // (`barSideInset`), so nothing shifts sideways when switching between the two tabs.
             // The photos keep their own, narrower margin.
             ZStack { content }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .bottom) {
+                    floatingBars.fixedSize(horizontal: false, vertical: true)
+                }
                 .toolbar(.hidden, for: .navigationBar)
                 .safeAreaInset(edge: .top) { topBar.padding(.top, topGap) }   // 0 except on an iPhone Duo
                 .safeAreaInset(edge: .bottom) { bottomBars }
@@ -374,18 +388,18 @@ struct PhotoTestView: View {
                 // A save that did not happen says WHY, and stays until it is read: an alert,
                 // not the toast with the red cross. When the reason is the app's Photos
                 // permission, the alert leads to the switch.
-                .alert("Could not save to Photos",
+                .alert(tr("Could not save to Photos"),
                        isPresented: Binding(get: { saveProblem != nil },
                                             set: { if !$0 { saveProblem = nil } }),
                        presenting: saveProblem) { problem in
                     if problem.offerSettings {
-                        Button("Open Settings") {
+                        Button(tr("Open Settings")) {
                             if let url = URL(string: UIApplication.openSettingsURLString) {
                                 UIApplication.shared.open(url)
                             }
                         }
                     }
-                    Button("OK", role: .cancel) { }
+                    Button(tr("OK"), role: .cancel) { }
                 } message: { problem in
                     Text(problem.message)
                 }
@@ -413,20 +427,26 @@ struct PhotoTestView: View {
         let i = shown?.inf ?? avgInf
         let d = shown?.dec ?? avgDec
         let mk = shown?.maskMs ?? avgMask
+        // a two-stage model: each model's time - this photo's, or the run's averages
+        var models = shown?.models
+        if shown == nil, !done.isEmpty, done.allSatisfy({ $0.models != nil }) {
+            models = (first: done.reduce(0.0) { $0 + ($1.models?.first ?? 0) } / n,
+                      second: done.reduce(0.0) { $0 + ($1.models?.second ?? 0) } / n)
+        }
         let e2e = p + i + d + (isSeg ? mk : 0)
         var extras: [(String, String)] = []
         if let s = shown {
-            extras = [("image", "\(page + 1)/\(shots.count)"),
-                      ("size", "\(s.image.width)x\(s.image.height)"),
-                      ("file", s.name),
-                      ("type", s.type),
+            extras = [(tr("image"), "\(page + 1)/\(shots.count)"),
+                      (tr("size", context: "image"), "\(s.image.width)x\(s.image.height)"),
+                      (tr("file"), s.name),
+                      (tr("type"), s.type),
                       ("e2e", String(format: "%.1f ms", e2e)),
-                      ("dets", "\(s.dets.count)")]
+                      (tr("dets"), "\(s.dets.count)")]
         } else if !done.isEmpty {
-            extras = [("images", "\(shots.count)"),
-                      ("wall", String(format: "%.2f s", wall)),
-                      ("total dets", "\(totalDets)"),
-                      ("avg e2e", String(format: "%.1f ms", e2e))]
+            extras = [(tr("images"), "\(shots.count)"),
+                      (tr("wall"), String(format: "%.2f s", wall)),
+                      (tr("total dets"), "\(totalDets)"),
+                      (tr("avg e2e"), String(format: "%.1f ms", e2e))]
         }
         // the green number: this photo's detections in the pager, the run's total in the gallery
         var count = totalDets
@@ -437,7 +457,7 @@ struct PhotoTestView: View {
                         dets: count,
                         fpsLabel: perImage ? "ms" : "FPS", active: !done.isEmpty,
                         extras: extras, mode: perImage ? .ms : .fps, fullWidth: true,
-                        mask: isSeg ? mk : nil)
+                        mask: isSeg ? mk : nil, models: models)
             .frame(maxWidth: .infinity)
             .barColumn()   // as wide as the tab bar, like Live's HUD; a phone's width on a wide screen
     }
@@ -446,25 +466,41 @@ struct PhotoTestView: View {
 
     @ViewBuilder private var content: some View {
         if shots.isEmpty {
-            ContentUnavailableView("No photos", systemImage: "photo.on.rectangle.angled",
-                                   description: Text("Pick up to 100 images"))
+            ContentUnavailableView(tr("No photos"), systemImage: "photo.on.rectangle.angled",
+                                   description: Text(tr("Pick up to 100 images")))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .safeAreaInset(edge: .bottom, spacing: 0) { floatingBarsRoom }
         } else {
             // The gallery is ALWAYS there, and the pager lies over it while a photo is open.
             // The two used to replace each other, each with a transition, and a gallery that
             // was being faded in was confined to the safe area until its transition ended:
             // for a quarter of a second the strips behind the top bar and the stats HUD were
             // black, then the photos appeared there. Now leaving a photo only takes the pager
-            // away, and the gallery under it is already laid out behind the bars (and is
-            // where it was scrolled to).
+            // away (`closePager`), and the gallery under it is already laid out behind the
+            // bars (and is where it was scrolled to).
             ZStack {
                 gallery
+                    .safeAreaInset(edge: .bottom, spacing: 0) { floatingBarsRoom }
                     .allowsHitTesting(viewMode == .gallery)
                     .accessibilityHidden(viewMode != .gallery)
                 if viewMode == .pager {
+                    // Coming up, the pager has a transition. Going away it has none: while
+                    // `leaving` it stays in this stack, laid out exactly as it was, and is
+                    // only DRAWN fainter and smaller; `closePager` takes it out once it
+                    // can no longer be seen. It used to leave with the transition it came
+                    // with, and on the phone the photo jumped about and flickered for that
+                    // third of a second. Why was not seen here; two things could move the
+                    // photo then, and neither can now. A view that is on its way out is laid
+                    // out as SwiftUI sees fit (the gallery, faded in like this, was held to
+                    // the safe area until it had arrived). And the bars changed to the
+                    // gallery's at the same moment, under a photo that is fitted between them.
                     pager
+                        .opacity(leaving ? 0 : 1)
+                        .scaleEffect(leaving ? 0.92 : 1)
+                        .allowsHitTesting(!leaving)
                         .zIndex(1)      // on top of the gallery also while it fades out
-                        .transition(.scale(scale: 1.08).combined(with: .opacity))
+                        .transition(.asymmetric(insertion: .scale(scale: 1.08).combined(with: .opacity),
+                                                removal: .identity))
                 }
             }
         }
@@ -486,17 +522,17 @@ struct PhotoTestView: View {
     /// The pager itself is the whole screen, so a photo that is zoomed in passes behind the
     /// bars. At REST the photo is fitted into what the bars leave free - centred on the whole
     /// screen, its lower edge lay under the stats HUD. The reader is laid out in the safe
-    /// area, between the top bar and the bottom group, and tells each page how far that area
-    /// is from the edges of the screen; it follows the bars when the HUD is expanded or
-    /// hidden or the tuning panel opens. The background covers the gallery underneath.
+    /// area, between the top bar and the stats HUD, and tells each page how far that area
+    /// is from the edges of the screen; it follows the HUD when that is expanded or hidden.
+    /// Nothing else takes room from the photo: the tuning panel, the progress bar and the
+    /// messages lie over it (`floatingBars`). The panel used to push the photo up and make
+    /// it smaller each time it was opened. The background covers the gallery underneath.
     private var pager: some View {
         GeometryReader { free in
             let clear = free.safeAreaInsets
             TabView(selection: $page) {
                 ForEach(Array(shots.enumerated()), id: \.element.id) { i, shot in
-                    ZoomableScrollView(onExit: {
-                        withAnimation(.spring(duration: 0.35)) { viewMode = .gallery }
-                    }) {
+                    ZoomableScrollView(onExit: { closePager() }) {
                         annotated(shot, clear: clear)
                     }
                     .ignoresSafeArea()
@@ -589,7 +625,30 @@ struct PhotoTestView: View {
             }
         } else {
             page = shots.firstIndex(where: { $0.id == shot.id }) ?? 0
+            leaving = false
             withAnimation(.spring(duration: 0.35)) { viewMode = .pager }
+        }
+    }
+
+    /// Back to the gallery from an open photo (a pinch or a swipe down, `ZoomableScrollView`).
+    /// First the pager is only drawn away - fainter and smaller, in the place and at the
+    /// size it has - and `viewMode` changes when that is over. Until then nothing the photo
+    /// is laid out by changes: not the pager's own place, and not the bars it is fitted
+    /// between (expanded, the stats HUD has a row more for a photo than for the run). So for
+    /// that moment the bars still speak for the photo.
+    /// The wait is 0.4 s: the spring has the pager under 1% of its opacity by then.
+    /// `leaving` stays set while the gallery is up and is cleared where a photo is opened.
+    private func closePager() {
+        guard viewMode == .pager, !leaving else { return }
+        leaveGen += 1
+        let gen = leaveGen
+        withAnimation(.spring(duration: 0.35)) { leaving = true }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            // not when a photo was opened meanwhile (a single photo that finished loading)
+            if leaving, leaveGen == gen {
+                withAnimation(.spring(duration: 0.35)) { viewMode = .gallery }
+            }
         }
     }
 
@@ -606,10 +665,30 @@ struct PhotoTestView: View {
             .barColumn()
     }
 
-    /// What floats over the bottom of the photos, above the tab bar. The stats HUD is last
-    /// and keeps the place it has in Live (20 pt above the tab bar, `hudBottomGap`); the rest
-    /// stacks on it.
+    /// The bottom safe-area inset: the stats HUD and nothing else, in the place it has in
+    /// Live (20 pt above the tab bar, `hudBottomGap`). Its height is the only room taken
+    /// from an open photo. The stack is the one the messages, the progress bar and the
+    /// tuning panel used to be in as well, so the HUD is where it was.
+    /// (For one build those bars were an overlay of THIS view, hung above it by an
+    /// alignment guide. On the device the guide had no effect: they began at the HUD's
+    /// upper edge and ran down over it and under the tab bar - 1021.PNG, 1022.PNG.)
     private var bottomBars: some View {
+        VStack(spacing: 8) {
+            if showHUD { hud.padding(.bottom, hudGap) }
+        }
+    }
+
+    /// Whether anything floats above the stats HUD just now.
+    private var hasFloatingBars: Bool {
+        !importNote.isEmpty || !errorText.isEmpty || phase != .idle || showTuning
+    }
+
+    /// What lies over the photos, above the stats HUD: the messages, the progress bar and
+    /// the tuning panel. They come and go, and an open photo keeps its size and place under
+    /// them; only the HUD takes room from it. The body lays them over the content with
+    /// their lower edge on the lower edge of the free area, the line an open photo is
+    /// fitted to: the same small gap to the HUD as the photo has.
+    private var floatingBars: some View {
         VStack(spacing: 8) {
             if !importNote.isEmpty {
                 noticeBox(importNote)
@@ -627,7 +706,20 @@ struct PhotoTestView: View {
                             boxScale: $boxScale)
                     .barColumn()
             }
-            if showHUD { hud.padding(.bottom, hudGap) }
+        }
+    }
+
+    /// The room `floatingBars` take, as a bottom inset for what has to stay clear of them:
+    /// the gallery, which comes to rest above them, and the empty screen, which centres its
+    /// text above them. It is the bars themselves, laid out and not drawn, so it is exactly
+    /// as high as they are, plus 8 pt between them and the last row; nothing when there
+    /// are none.
+    @ViewBuilder private var floatingBarsRoom: some View {
+        if hasFloatingBars {
+            floatingBars
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 8)
+                .hidden()
         }
     }
 
@@ -635,11 +727,11 @@ struct PhotoTestView: View {
         HStack(spacing: 10) {
             if phase == .loadingModel {
                 ProgressView()
-                Text("Loading the model (\(compute.rawValue))")
+                Text(tr("Loading the model ({0})", compute.label))
                     .font(.caption)
                 Spacer(minLength: 0)
             } else {
-                Text(phase == .loading ? "Loading / iCloud" : "Inference")
+                Text(phase == .loading ? tr("Loading / iCloud") : tr("Inference"))
                     .font(.caption)
                 ProgressView(value: Double(progress), total: Double(max(progressTotal, 1)))
                     .progressViewStyle(.linear)
@@ -697,7 +789,7 @@ struct PhotoTestView: View {
     private var controls: some View {
         HStack(spacing: narrow ? 6 : nil) {
             Menu {
-                Picker("Model", selection: $selectedModel) {
+                Picker(tr("Model"), selection: $selectedModel) {
                     ForEach(models) { m in
                         // the model's type as an icon beside its name
                         Label { Text(m.fullName) } icon: { ModelIcon.image(m.kind) }
@@ -709,11 +801,12 @@ struct PhotoTestView: View {
             }
             .fixedSize()
             .disabled(busy)
-            Picker("Compute", selection: $compute) {
+            Picker(tr("Compute"), selection: $compute) {
                 ForEach(ComputeChoice.available(allowCPU: allowCPU)) { c in
-                    Text(c.rawValue).lineLimit(1).fixedSize().tag(c)
+                    Text(c.label).lineLimit(1).fixedSize().tag(c)
                 }
             }
+            .id(localizer.language)   // a picker keeps its options' names: a new one per language (Localization.swift)
             .fixedSize()
             .disabled(busy)
             Spacer(minLength: 0)        // pickers left, buttons right: the bar spans the full width
@@ -792,7 +885,7 @@ struct PhotoTestView: View {
                 barIcon("xmark")
             }
             .buttonStyle(.bordered)
-            Text(selected.isEmpty ? "Select photos" : "\(selected.count) selected")
+            Text(selected.isEmpty ? tr("Select photos") : tr("{0} selected", selected.count))
                 .font(.subheadline.monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
@@ -801,7 +894,7 @@ struct PhotoTestView: View {
             Button {
                 selected = all ? [] : Set(shots.map { $0.id })
             } label: {
-                Text(all ? "Deselect" : "Select all")
+                Text(all ? tr("Deselect") : tr("Select all"))
                     .font(.subheadline)
                     .frame(height: 20)
             }
@@ -834,11 +927,11 @@ struct PhotoTestView: View {
         .alert(Text(prompt.title), isPresented: $asking) {
             switch prompt {
             case .save:
-                Button("Save") { exportImages(selected) }
+                Button(tr("Save")) { exportImages(selected) }
             case .remove:
-                Button("Remove", role: .destructive) { removeSelected() }
+                Button(tr("Remove"), role: .destructive) { removeSelected() }
             }
-            Button("Cancel", role: .cancel) { }
+            Button(tr("Cancel"), role: .cancel) { }
         } message: {
             Text(prompt.message)
         }
@@ -981,7 +1074,7 @@ struct PhotoTestView: View {
                 if bytes > photoByteLimit {
                     // by the file's own name. The picker gave none: the photo is counted
                     // off among those picked, no name is made up for it.
-                    let shown = fileName ?? "Image \(idx + 1) of \(take.count)"
+                    let shown = fileName ?? tr("Image {0} of {1}", idx + 1, take.count)
                     tooBig.append("\(shown) (\(megabytes(bytes)))")
                 } else if let data, let img = decodedPhoto(data) {
                     added.append(Shot(id: firstID + idx, image: img, name: name, type: type,
@@ -1004,8 +1097,9 @@ struct PhotoTestView: View {
                 if !newShots.isEmpty {
                     if wasEmpty {
                         page = 0
+                        leaving = false
                         viewMode = newShots.count > 1 ? .gallery : .pager
-                    } else if viewMode == .pager {
+                    } else if viewMode == .pager, !leaving {
                         page = firstNew         // the pager goes to the first new photo
                     }
                 }
@@ -1085,8 +1179,13 @@ struct PhotoTestView: View {
                         let pool = Array(det.candidates(raw, confFloor: candidateFloor).prefix(candidateCap))
                         return Pass(dets: d, mask: mk, pool: pool,
                                     protos: det.isSegment ? raw.maskOnlyCompact() : nil,
-                                    pre: (b - a) * 1000 - raw.inferMs, inf: raw.inferMs,
-                                    dec: (c - b) * 1000, maskMs: (e - c) * 1000)
+                                    // a two-stage model decodes inside its pass: that time is
+                                    // the decode bar's, not the preprocess bar's (see Live)
+                                    pre: (b - a) * 1000 - raw.inferMs - (raw.twoStage?.decodeMs ?? 0),
+                                    inf: raw.inferMs,
+                                    dec: (c - b) * 1000 + (raw.twoStage?.decodeMs ?? 0),
+                                    maskMs: (e - c) * 1000,
+                                    models: raw.twoStage.map { (first: $0.firstMs, second: $0.secondMs) })
                     }
                     // this photo's share of the run's wall time: from the end of the previous
                     // pass to the end of this one, so the shares add up to the whole loop
@@ -1097,7 +1196,7 @@ struct PhotoTestView: View {
                 }
                 await MainActor.run { finishRun() }
             } catch {
-                let text = error.localizedDescription
+                let text = localizedReason(error)
                 let loadFailed = !ready
                 await MainActor.run { failRun(text, loadFailed: loadFailed) }
             }
@@ -1119,6 +1218,7 @@ struct PhotoTestView: View {
         s.pre = pass.pre
         s.inf = pass.inf
         s.dec = pass.dec
+        s.models = pass.models
         s.maskMs = pass.maskMs
         s.wall = wall
         s.done = true
@@ -1178,7 +1278,7 @@ struct PhotoTestView: View {
     }
 
     private func failRun(_ text: String, loadFailed: Bool) {
-        errorText = "ERROR: \(text)"
+        errorText = tr("ERROR: {0}", text)
         isRunning = false
         phase = .idle
         guard loadFailed else { return }
@@ -1318,7 +1418,7 @@ struct PhotoTestView: View {
         exportToastGen += 1
         let gen = exportToastGen
         withAnimation(.spring(duration: 0.3)) {
-            exportMsg = n == 1 ? "Saved 1 image to Photos" : "Saved \(n) images to Photos"
+            exportMsg = n == 1 ? tr("Saved 1 image to Photos") : tr("Saved {0} images to Photos", n)
         }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_600_000_000)
@@ -1612,6 +1712,7 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
         var onExit: (() -> Void)?
         private var exitFired = false
         private var pinchFromRest = false   // the zoom in progress began on a photo at its resting size
+        private var still: UIView?          // the picture standing in for the scroll view on the way out (`hold`)
         init(host: UIHostingController<Content>) { self.host = host }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { host.view }
@@ -1628,7 +1729,30 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
             if !exitFired, pinchFromRest, sv.zoomScale < sv.minimumZoomScale * 0.85,
                sv.pinchGestureRecognizer?.state == .changed {
                 exitFired = true
+                hold(sv)
                 onExit?()
+            }
+        }
+
+        /// Leaving by a pinch: the fingers are still down, and when they lift, the scroll
+        /// view zooms the photo back up to its resting size. The pager is fading by then,
+        /// so the photo that had just been pinched small grew again on its way out. What
+        /// the scroll view shows at this instant is therefore left in its place as a still
+        /// picture, the scroll view is hidden behind it, and the picture fades with the
+        /// pager. Both are put back afterwards in case the view is kept. When no picture
+        /// can be taken, nothing is hidden and the photo is seen to grow, as before.
+        private func hold(_ sv: UIScrollView) {
+            guard still == nil, let page = sv.superview,
+                  let picture = sv.snapshotView(afterScreenUpdates: false) else { return }
+            picture.frame = sv.frame
+            picture.isUserInteractionEnabled = false
+            page.insertSubview(picture, aboveSubview: sv)
+            sv.isHidden = true
+            still = picture
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self, weak sv] in
+                picture.removeFromSuperview()
+                sv?.isHidden = false
+                self?.still = nil
             }
         }
 
@@ -1689,8 +1813,8 @@ struct ZoomableScrollView<Content: View>: UIViewRepresentable {
                 let speed = pan.velocity(in: sv).y
                 if dy > 110 || (dy > 40 && speed > 900) {
                     onExit?()
-                    // the pager is on its way out and takes this view with it; put the photo
-                    // back afterwards in case the view is kept
+                    // the pager fades out with the photo where the finger left it, and takes
+                    // this view with it; put the photo back afterwards in case the view is kept
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                         view.transform = .identity
                         view.alpha = 1

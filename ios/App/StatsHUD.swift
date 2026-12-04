@@ -65,8 +65,13 @@ struct StatsHUD: View {
     var mode: DialMode = .fps
     var fullWidth: Bool = false
     var mask: Double? = nil    // seg mask-compose ms; nil hides the bar (det models)
+    /// A two-stage model (top-down pose: a person detector, then the pose model): the time
+    /// of each model, ms; `inf` is their sum. The two get a bar each - retracted, in place
+    /// of preprocess and inference; expanded, in place of inference. nil for one model.
+    var models: (first: Double, second: Double)? = nil
 
     @Environment(\.duoOuterDisplay) private var narrow   // iPhone Duo, outer display
+    @ObservedObject private var localizer = Localizer.shared   // the row names follow the language
     @State private var thermal = ProcessInfo.processInfo.thermalState
     @State private var expanded = false   // tap toggles the detailed-stats section
     @State private var rowWidth: CGFloat = 0   // measured main-row width: the expanded
@@ -119,14 +124,19 @@ struct StatsHUD: View {
     /// postprocess and end-to-end rows on wider scales.
     private var details: some View {
         VStack(alignment: .leading, spacing: 5) {
-            DetailBar(icon: "aspectratio", name: "preprocess", ms: pre)
-            DetailBar(icon: "cpu", name: "inference", ms: inf)
-            DetailBar(icon: "rectangle.dashed", name: "decode", ms: dec)
-            if let mask {
-                DetailBar(icon: "person.and.background.dotted", name: "mask", ms: mask)
+            DetailBar(icon: "aspectratio", name: tr("preprocess"), ms: pre)
+            if let models {
+                DetailBar(icon: "1.square", name: tr("model 1"), ms: models.first)
+                DetailBar(icon: "2.square", name: tr("model 2"), ms: models.second)
+            } else {
+                DetailBar(icon: "cpu", name: tr("inference"), ms: inf)
             }
-            DetailBar(icon: "gearshape.2", name: "postprocess", ms: dec + (mask ?? 0))
-            DetailBar(icon: "timer", name: "end to end",
+            DetailBar(icon: "rectangle.dashed", name: tr("decode"), ms: dec)
+            if let mask {
+                DetailBar(icon: "person.and.background.dotted", name: tr("mask"), ms: mask)
+            }
+            DetailBar(icon: "gearshape.2", name: tr("postprocess"), ms: dec + (mask ?? 0))
+            DetailBar(icon: "timer", name: tr("end to end"),
                       ms: pre + inf + dec + (mask ?? 0), fullScale: 100, greenUntil: 50)
         }
     }
@@ -158,8 +168,14 @@ struct StatsHUD: View {
                 // bar has on the outer display of an iPhone Duo, where the bars are 60 pt
                 let bar: CGFloat = narrow ? 60 : 90
                 VStack(alignment: .leading, spacing: 5) {
-                    StageBar(icon: "aspectratio", ms: pre, barWidth: bar)        // preprocess
-                    StageBar(icon: "cpu", ms: inf, barWidth: bar)                // inference
+                    if let models {
+                        // two models: three bars as ever, the models and the decoding
+                        StageBar(icon: "1.square", ms: models.first, barWidth: bar)    // model 1
+                        StageBar(icon: "2.square", ms: models.second, barWidth: bar)   // model 2
+                    } else {
+                        StageBar(icon: "aspectratio", ms: pre, barWidth: bar)        // preprocess
+                        StageBar(icon: "cpu", ms: inf, barWidth: bar)                // inference
+                    }
                     StageBar(icon: "rectangle.dashed", ms: dec, barWidth: bar)   // decode
                     if let mask {                                                // mask compose
                         StageBar(icon: "person.and.background.dotted", ms: mask, barWidth: bar)
@@ -171,7 +187,8 @@ struct StatsHUD: View {
                 Text("\(dets)")
                     .font(.system(.title3, design: .rounded).bold())
                     .foregroundStyle(.green)
-                Text("dets").font(.caption2).foregroundStyle(.secondary)
+                Text(tr("dets")).font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.7)   // the column is 40 pt whatever the language
             }
             .frame(width: 40)
         }
@@ -507,6 +524,7 @@ enum ModelIcon {
 /// the full name (`Label { Text(m.fullName) } icon: { ModelIcon.image(m.kind) }`).
 struct ModelChip: View {
     let model: BundledModel?
+    @ObservedObject private var localizer = Localizer.shared   // "Model", while none is chosen
     var body: some View {
         HStack(spacing: 4) {
             if let model {
@@ -514,7 +532,7 @@ struct ModelChip: View {
                     .resizable().scaledToFit()
                     .frame(width: 17, height: 17)
             }
-            Text(model?.shortID ?? "Model").lineLimit(1)
+            Text(model?.shortID ?? tr("Model")).lineLimit(1)
             Image(systemName: "chevron.up.chevron.down").font(.caption2)
         }
     }
@@ -749,6 +767,7 @@ struct TuningPanel: View {
     var pose: Binding<PoseDisplay>? = nil        // non-nil only for pose models
     var wholeBody = false                        // the pose model reports 133 keypoints
     var boxScale: Binding<CGFloat>? = nil        // non-nil only in Photo: box thickness and label size
+    @ObservedObject private var localizer = Localizer.shared   // the labels follow the language
 
     /// A pose model showing skeletons only: nothing the box styles would change is drawn.
     private var skeletonOnly: Bool { pose?.wrappedValue.overlay == .skeleton }
@@ -759,37 +778,45 @@ struct TuningPanel: View {
         return pose.handLines
     }
 
+    /// Width of the column of lever names. 34 pt holds "conf", "IoU", "box" and "size", as it
+    /// always did; the Chinese name of the box lever has three characters (检测框, 偵測框),
+    /// 36 pt at this size, so in Chinese the column is 40 and the sliders 6 pt shorter.
+    private var leverNameWidth: CGFloat { localizer.language == .english ? 34 : 40 }
+
     var body: some View {
         VStack(spacing: 8) {
             if let style, !skeletonOnly {
-                Picker("Style", selection: style) {
+                Picker(tr("Style"), selection: style) {
                     ForEach(BoxStyle.allCases) { s in
                         Text(s.label).lineLimit(1).fixedSize().tag(s)
                     }
                 }
                 .pickerStyle(.segmented)
+                .id(localizer.language)   // a picker keeps its options' names: a new one per language (Localization.swift)
             }
             if let segOverlay {
-                Picker("Overlay", selection: segOverlay) {
+                Picker(tr("Overlay"), selection: segOverlay) {
                     ForEach(SegOverlay.allCases, id: \.self) { o in
-                        Text(o.rawValue.capitalized).lineLimit(1).fixedSize().tag(o)
+                        Text(o.label).lineLimit(1).fixedSize().tag(o)
                     }
                 }
                 .pickerStyle(.segmented)
+                .id(localizer.language)   // a picker keeps its options' names: a new one per language (Localization.swift)
             }
             if let pose {
-                Picker("Pose overlay", selection: pose.overlay) {
+                Picker(tr("Pose overlay"), selection: pose.overlay) {
                     ForEach(PoseOverlay.allCases, id: \.self) { o in
-                        Text(o.rawValue.capitalized).lineLimit(1).fixedSize().tag(o)
+                        Text(o.label).lineLimit(1).fixedSize().tag(o)
                     }
                 }
                 .pickerStyle(.segmented)
+                .id(localizer.language)   // a picker keeps its options' names: a new one per language (Localization.swift)
                 if wholeBody && pose.wrappedValue.drawsSkeleton {
                     HStack(spacing: 8) {
-                        OnOffButton(title: "Body", isOn: pose.body)
-                        OnOffButton(title: "Feet", isOn: pose.feet)
-                        OnOffButton(title: "Face", isOn: pose.face)
-                        OnOffButton(title: "Hands", isOn: pose.hands)
+                        OnOffButton(title: tr("Body"), isOn: pose.body)
+                        OnOffButton(title: tr("Feet"), isOn: pose.feet)
+                        OnOffButton(title: tr("Face"), isOn: pose.face)
+                        OnOffButton(title: tr("Hands"), isOn: pose.hands)
                     }
                 }
             }
@@ -799,10 +826,10 @@ struct TuningPanel: View {
             if handLines != nil || hudVisible != nil {
                 HStack(spacing: 18) {
                     if let handLines {
-                        Toggle("Hand skeleton", isOn: handLines)
+                        Toggle(tr("Hand skeleton"), isOn: handLines)
                     }
                     if let hudVisible {
-                        Toggle("Show stats HUD", isOn: hudVisible)
+                        Toggle(tr("Show stats HUD"), isOn: hudVisible)
                     }
                 }
                 .font(.caption)
@@ -810,20 +837,20 @@ struct TuningPanel: View {
                 .minimumScaleFactor(0.85)
             }
             HStack {
-                Text("conf").font(.caption).frame(width: 34, alignment: .leading)
+                Text("conf").font(.caption).frame(width: leverNameWidth, alignment: .leading)
                 Slider(value: $conf, in: 0.05...0.9)
                 Text(String(format: "%.2f", conf)).font(.caption.monospacedDigit()).frame(width: 34)
             }
             if let iou {
                 HStack {
-                    Text("IoU").font(.caption).frame(width: 34, alignment: .leading)
+                    Text("IoU").font(.caption).frame(width: leverNameWidth, alignment: .leading)
                     Slider(value: iou, in: 0.1...0.9)
                     Text(String(format: "%.2f", iou.wrappedValue)).font(.caption.monospacedDigit()).frame(width: 34)
                 }
             }
             if let boxScale, !skeletonOnly {
                 HStack {
-                    Text("box").font(.caption).frame(width: 34, alignment: .leading)
+                    Text(tr("box")).font(.caption).lineLimit(1).minimumScaleFactor(0.8).frame(width: leverNameWidth, alignment: .leading)
                     Slider(value: boxScale, in: 0.5...2.5)
                     Text(String(format: "%.1fx", Double(boxScale.wrappedValue)))
                         .font(.caption.monospacedDigit()).frame(width: 34)
@@ -831,13 +858,13 @@ struct TuningPanel: View {
             }
             if let pose, pose.wrappedValue.drawsSkeleton {
                 HStack {
-                    Text("kpt").font(.caption).frame(width: 34, alignment: .leading)
+                    Text("kpt").font(.caption).frame(width: leverNameWidth, alignment: .leading)
                     Slider(value: pose.minConfidence, in: 0.05...0.95)
                     Text(String(format: "%.2f", pose.wrappedValue.minConfidence))
                         .font(.caption.monospacedDigit()).frame(width: 34)
                 }
                 HStack {
-                    Text("size").font(.caption).frame(width: 34, alignment: .leading)
+                    Text(tr("size")).font(.caption).lineLimit(1).minimumScaleFactor(0.8).frame(width: leverNameWidth, alignment: .leading)
                     Slider(value: pose.size, in: 0.5...2.5)
                     Text(String(format: "%.1fx", Double(pose.wrappedValue.size)))
                         .font(.caption.monospacedDigit()).frame(width: 34)
@@ -846,6 +873,28 @@ struct TuningPanel: View {
         }
         .padding(10)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+// What the tuning panel calls the Kit's overlay choices. The Kit's raw values ("masks",
+// "boxes" ...) are its own and are not shown.
+extension SegOverlay {
+    var label: String {
+        switch self {
+        case .masks: return tr("Masks")
+        case .boxes: return tr("Boxes")
+        case .both: return tr("Both")
+        }
+    }
+}
+
+extension PoseOverlay {
+    var label: String {
+        switch self {
+        case .skeleton: return tr("Skeleton")
+        case .boxes: return tr("Boxes")
+        case .both: return tr("Both")
+        }
     }
 }
 
